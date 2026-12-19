@@ -1,1 +1,7 @@
-# .gitignore
+# Local deployment credentials
+.env
+.env.*
+!.env.example
+.kube/
+.rancher/
+kubeconfig

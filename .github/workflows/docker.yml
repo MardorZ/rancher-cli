@@ -9,6 +9,7 @@ on:
       - .dockerignore
       - build_and_upload.ps1
       - update_versions.ps1
+      - tests/**
       - .github/workflows/docker.yml
   schedule:
     - cron: '17 */6 * * *'
@@ -22,7 +23,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  pull-request:
+    name: Test without publishing
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test updater and build the pinned image
+        shell: pwsh
+        run: |
+          ./tests/update_versions.ps1
+          ./build_and_upload.ps1 -BuildOnly
+
   image:
+    name: Build, test and publish
+    if: >-
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      github.repository == 'MardorZ/rancher-cli'
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -30,14 +53,18 @@ jobs:
       previous: ${{ steps.releases.outputs.previous }}
       dockerfile: ${{ steps.releases.outputs.dockerfile }}
       pair: ${{ steps.build.outputs.pair }}
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Test release selection
+        shell: pwsh
+        run: ./tests/update_versions.ps1
+
       - name: Check stable releases and validate checksums
         id: releases
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
@@ -56,10 +83,9 @@ jobs:
         shell: pwsh
         run: ./build_and_upload.ps1 -BuildOnly
 
-      - name: Publish combined tag, Rancher tag and latest
-        if: >-
-          steps.build.outcome == 'success' && github.event_name != 'pull_request' &&
-          github.ref == 'refs/heads/main' && github.repository == 'MardorZ/rancher-cli'
+      - name: Publish the same image to GitHub Packages and Docker Hub
+        id: publish
+        if: steps.build.outcome == 'success'
         env:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           GH_TOKEN: ${{ github.token }}
@@ -72,32 +98,90 @@ jobs:
             echo 'main has advanced. Refusing to publish an outdated build.' >&2
             exit 1
           fi
-          image=mardorz/rancher-kubectl
+          hub=mardorz/rancher-kubectl
+          ghcr=ghcr.io/$hub
+          trap 'docker logout ghcr.io; docker logout' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           printf '%s' "$DOCKERHUB_TOKEN" | docker login --username mardorz --password-stdin
-          trap 'docker logout' EXIT
-          docker push "$image:$PAIR"
-          docker push "$image:$VERSION"
-          docker push "$image:latest"
+
+          # Publish the most specific tags first. Promote latest last.
+          digest=''
+          for tag in "$PAIR" "$VERSION" latest; do
+            docker tag "$hub:latest" "$ghcr:$tag"
+            for image in "$ghcr" "$hub"; do
+              docker push "$image:$tag" | tee "$RUNNER_TEMP/push.log"
+              pushed=$(awk '/digest: sha256:/ {print $3}' "$RUNNER_TEMP/push.log")
+              if [[ ! "$pushed" =~ ^sha256:[0-9a-f]{64}$ || "$pushed" != "${digest:-$pushed}" ]]; then
+                echo "::error::Missing or inconsistent digest for $image:$tag"
+                exit 1
+              fi
+              digest=$pushed
+            done
+          done
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          printf 'Published **%s** to GHCR and Docker Hub.\n\n`%s`\n' "$PAIR" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   record:
-    name: Record published versions and checksums
+    name: Record pins and create a GitHub release
     needs: image
-    if: >-
-      needs.image.outputs.changed == 'true' && github.event_name != 'pull_request' &&
-      github.ref == 'refs/heads/main' && github.repository == 'MardorZ/rancher-cli'
+    if: needs.image.outputs.digest != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PAIR: ${{ needs.image.outputs.pair }}
     steps:
       - name: Update only the Dockerfile if the previous pins still match
+        if: needs.image.outputs.changed == 'true'
+        id: pins
         env:
-          GH_TOKEN: ${{ github.token }}
           PREVIOUS: ${{ needs.image.outputs.previous }}
           DOCKERFILE: ${{ needs.image.outputs.dockerfile }}
-          PAIR: ${{ needs.image.outputs.pair }}
+        shell: bash
         run: |
           set -euo pipefail
           test -n "$DOCKERFILE"
-          gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/Dockerfile" \
+          sha=$(gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/Dockerfile" \
             -f branch=main -f sha="$PREVIOUS" -f content="$DOCKERFILE" \
-            -f message="Pin published clients $PAIR" --jq .commit.html_url
+            -f message="Pin published clients $PAIR" --jq .commit.sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Release each client pair once
+        env:
+          GH_REPO: ${{ github.repository }}
+          TARGET: ${{ steps.pins.outputs.sha || github.sha }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$PAIR"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag already exists. Keeping its original build information."
+            exit 0
+          fi
+          rancher=${PAIR%-kubectl-*}
+          kubectl=${PAIR#*-kubectl-}
+          cat > notes.md <<EOF
+          Linux/amd64 image with [Rancher CLI v$rancher](https://github.com/rancher/cli/releases/tag/v$rancher) and [kubectl v$kubectl](https://github.com/kubernetes/kubernetes/releases/tag/v$kubectl).
+
+          ### Pull from either registry
+
+          \`\`\`sh
+          docker pull ghcr.io/mardorz/rancher-kubectl:$PAIR
+          docker pull mardorz/rancher-kubectl:$PAIR
+          \`\`\`
+
+          ### Reproduce the original build
+
+          Client tags can receive Debian rebuilds. Pin the original image by digest.
+
+          \`\`\`sh
+          docker pull ghcr.io/mardorz/rancher-kubectl@$DIGEST
+          \`\`\`
+
+          [Usage and Bitbucket example](https://github.com/$GH_REPO#how-to-use-the-image) · [Build log](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
+          EOF
+          gh release create "$tag" --target "$TARGET" --latest --notes-file notes.md \
+            --title "Rancher CLI $rancher · kubectl $kubectl"
