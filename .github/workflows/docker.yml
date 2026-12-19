@@ -8,7 +8,10 @@ on:
       - Dockerfile
       - .dockerignore
       - build_and_upload.ps1
+      - update_versions.ps1
       - .github/workflows/docker.yml
+  schedule:
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -22,25 +25,79 @@ jobs:
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.releases.outputs.changed }}
+      previous: ${{ steps.releases.outputs.previous }}
+      dockerfile: ${{ steps.releases.outputs.dockerfile }}
+      pair: ${{ steps.build.outputs.pair }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Build and test both clients
-        shell: pwsh
-        run: ./build_and_upload.ps1 -BuildOnly
-
-      - name: Publish version and latest to Docker Hub
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'MardorZ/rancher-cli'
-        env:
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Check stable releases and validate checksums
+        id: releases
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
+          pwsh -NoProfile -File ./update_versions.ps1
+          if git diff --quiet -- Dockerfile; then
+            echo 'Both clients are current.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "previous=$(git rev-parse HEAD:Dockerfile)" >> "$GITHUB_OUTPUT"
+            echo "dockerfile=$(base64 -w0 Dockerfile)" >> "$GITHUB_OUTPUT"
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and test both clients
+        id: build
+        if: github.event_name != 'schedule' || steps.releases.outputs.changed == 'true'
+        shell: pwsh
+        run: ./build_and_upload.ps1 -BuildOnly
+
+      - name: Publish combined tag, Rancher tag and latest
+        if: >-
+          steps.build.outcome == 'success' && github.event_name != 'pull_request' &&
+          github.ref == 'refs/heads/main' && github.repository == 'MardorZ/rancher-cli'
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PAIR: ${{ steps.build.outputs.pair }}
+          VERSION: ${{ steps.build.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) != "$GITHUB_SHA" ]]; then
+            echo 'main has advanced. Refusing to publish an outdated build.' >&2
+            exit 1
+          fi
           image=mardorz/rancher-kubectl
-          version=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$image:latest")
           printf '%s' "$DOCKERHUB_TOKEN" | docker login --username mardorz --password-stdin
           trap 'docker logout' EXIT
-          docker push "$image:$version"
+          docker push "$image:$PAIR"
+          docker push "$image:$VERSION"
           docker push "$image:latest"
+
+  record:
+    name: Record published versions and checksums
+    needs: image
+    if: >-
+      needs.image.outputs.changed == 'true' && github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' && github.repository == 'MardorZ/rancher-cli'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Update only the Dockerfile if the previous pins still match
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ needs.image.outputs.previous }}
+          DOCKERFILE: ${{ needs.image.outputs.dockerfile }}
+          PAIR: ${{ needs.image.outputs.pair }}
+        run: |
+          set -euo pipefail
+          test -n "$DOCKERFILE"
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/Dockerfile" \
+            -f branch=main -f sha="$PREVIOUS" -f content="$DOCKERFILE" \
+            -f message="Pin published clients $PAIR" --jq .commit.html_url

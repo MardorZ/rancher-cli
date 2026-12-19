@@ -6,7 +6,8 @@ ARG KUBECTL_VERSION=1.38.0
 ARG KUBECTL_SHA256=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
 
 LABEL org.opencontainers.image.source="https://github.com/MardorZ/rancher-cli" \
-      org.opencontainers.image.version="${RANCHER_VERSION}"
+      org.opencontainers.image.version="${RANCHER_VERSION}" \
+      io.k8s.kubectl.version="${KUBECTL_VERSION}"
 
 RUN set -eu; \
     test "$(dpkg --print-architecture)" = amd64; \

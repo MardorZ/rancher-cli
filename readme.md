@@ -5,34 +5,52 @@
 Use this Linux/amd64 image in deployment jobs that manage Rancher clusters or
 Kubernetes resources. It includes curl, jq and CA certificates on Debian stable-slim.
 
-| Image tags | Rancher CLI | kubectl |
-| --- | --- | --- |
-| `2.16.1`, `latest` | [v2.16.1](https://github.com/rancher/cli/releases/tag/v2.16.1) | [v1.38.0](https://kubernetes.io/releases/) |
+## Choosing an image
+
+The [Dockerfile](Dockerfile) records the current versions and SHA-256 checksums.
+The workflow publishes three tags for each build. For example, with Rancher CLI
+2.16.1 and kubectl 1.38.0 the tags are as follows.
+
+| Tag | Tracks |
+| --- | --- |
+| `2.16.1-kubectl-1.38.0` | Both client versions |
+| `2.16.1` | Rancher CLI 2.16.1, including kubectl updates while it is current |
+| `latest` | The most recent successful build |
 
 ```sh
-docker run --rm mardorz/rancher-kubectl:2.16.1 rancher --version
-docker run --rm mardorz/rancher-kubectl:2.16.1 kubectl version --client
+docker run --rm mardorz/rancher-kubectl:latest rancher --version
+docker run --rm mardorz/rancher-kubectl:latest kubectl version --client
 ```
 
-The version tag tracks the Rancher CLI release. Pin the image digest for an
-exact build. Check the [kubectl version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl)
+Pin the image digest for an exact build. Check the
+[kubectl version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 before switching a pipeline to `latest`. The client must be within one minor
 version of the Kubernetes API server.
 
-## Build and publish
+## Automatic updates
 
-The Dockerfile pins both client versions and verifies each download with SHA-256.
-To upgrade, update the version arguments and their matching checksums from
-[Rancher releases](https://github.com/rancher/cli/releases) and the
-[kubectl Linux downloads](https://kubernetes.io/docs/tasks/tools/install-kubectl-linux/).
-Update the table above in the same commit.
+GitHub Actions checks the [latest stable Rancher CLI release](https://github.com/rancher/cli/releases/latest)
+and [stable kubectl version](https://dl.k8s.io/release/stable.txt) every six hours
+at 00:17, 06:17, 12:17 and 18:17 UTC. Scheduled runs skip the build when neither
+version has advanced. The updater rejects malformed metadata and changes to a
+checksum for an unchanged version. It never downgrades a client.
 
-Pull requests build the image and run both clients. Changes to the Dockerfile,
-build script, build context rules or workflow on `main` also publish the version
-tag and `latest` from the same build. To rebuild with updated Debian packages,
-select **Run workflow** on `main` in GitHub Actions. Publishing uses the
-`DOCKERHUB_TOKEN` repository secret for the `mardorz` account.
+When either version advances, the build verifies both downloads with SHA-256
+and checks the installed client versions before pushing the three tags.
+Only after all pushes succeed does a separate job commit the updated Dockerfile
+to `main`. Failed releases are retried on the next scheduled check.
 
-For a local build with Docker and PowerShell 7, run
+Pull requests build and test the pinned versions without publishing. Changes
+to the build files or workflow on `main` and **Run workflow** on `main` also
+check for updates and force a rebuild, even if only Debian packages changed.
+Publishing uses the `DOCKERHUB_TOKEN` repository secret for `mardorz`.
+
+GitHub can [disable scheduled workflows after 60 days of repository inactivity](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+If needed, re-enable the workflow in Actions and run it manually once.
+
+## Local builds
+
+With Docker and PowerShell 7, optionally run `./update_versions.ps1` to refresh
+the local Dockerfile, then run
 `./build_and_upload.ps1 -BuildOnly`. To publish locally, first sign in with
 `docker login`, then run `./build_and_upload.ps1` without the switch.
