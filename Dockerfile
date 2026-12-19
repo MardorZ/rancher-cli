@@ -1,5 +1,6 @@
 FROM debian:stable-slim
 
+# Keep each version next to its SHA-256 checksum for update_versions.ps1.
 ARG RANCHER_VERSION=2.16.1
 ARG RANCHER_SHA256=9f7a8004a34afce78f474014f77cb42fdb6db45543b59c062d430e8c64b6291e
 ARG KUBECTL_VERSION=1.38.0
