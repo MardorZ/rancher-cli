@@ -1,0 +1,46 @@
+name: Rancher CLI image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - build_and_upload.ps1
+      - .github/workflows/docker.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rancher-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and test both clients
+        shell: pwsh
+        run: ./build_and_upload.ps1 -BuildOnly
+
+      - name: Publish version and latest to Docker Hub
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'MardorZ/rancher-cli'
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=mardorz/rancher-kubectl
+          version=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$image:latest")
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username mardorz --password-stdin
+          trap 'docker logout' EXIT
+          docker push "$image:$version"
+          docker push "$image:latest"
