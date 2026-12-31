@@ -60,6 +60,7 @@ case "$1" in
     }
 
     # Verify every exact pair first. Move the rolling aliases and latest last.
+    : > "$root/digests"
     for version in $versions; do
       pair="$rancher-kubectl-$version"
       source="oci:$root/combined:$pair"
@@ -77,7 +78,8 @@ case "$1" in
     digest=$(skopeo inspect --raw "$source" | sha256sum | cut -d' ' -f1)
     promote "$rancher"
     promote latest
-    echo "digests=$(jq -Rn -c '[inputs | split(" ") | {key:.[0],value:.[1]}] | from_entries' < "$root/digests")" >> "$GITHUB_OUTPUT"
+    digests=$(jq -Rnc '[inputs | split(" ") | {key:.[0],value:.[1]}] | from_entries' < "$root/digests")
+    echo "digests=$digests" >> "$GITHUB_OUTPUT"
     ;;
   *) exit 2 ;;
 esac

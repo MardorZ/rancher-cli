@@ -34,9 +34,9 @@ if [[ ${1:-} == preview ]]; then exit 0; fi
 # A normal fast-forward push refuses to overwrite a newer main.
 git config user.name 'github-actions[bot]'
 git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-git add -- versions.json IMAGES.md
+git add -- versions.json
 if ! git diff --cached --quiet; then
-  git commit -m "Record verified images for Rancher CLI $rancher and kubectl $newest"
+  git commit -m "Pin published Rancher CLI $rancher and kubectl $newest with its two previous minor lines"
   git push origin HEAD:main
 fi
 target=$(git rev-parse HEAD)
@@ -67,3 +67,11 @@ EOF
   gh release create "v$pair" --target "$target" --latest="$latest" \
     --notes-file "$RUNNER_TEMP/notes.md" --title "Rancher CLI $rancher · kubectl $version"
 done
+
+# Only mark this build complete once every release exists. A failed release
+# leaves the previous marker intact, so the next scheduled check retries.
+git add -- IMAGES.md
+if ! git diff --cached --quiet; then
+  git commit -m "Record verified multi-platform digests for Rancher CLI $rancher"
+  git push origin HEAD:main
+fi

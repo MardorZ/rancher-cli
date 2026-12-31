@@ -15,7 +15,6 @@ on:
       - .github/workflows/docker.yml
   schedule:
     - cron: '17 */6 * * *'
-    - cron: '41 3 * * 1' # Weekly Debian refresh even when the CLIs are unchanged
   workflow_dispatch:
 
 permissions:
@@ -40,9 +39,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # Compare inputs with the last completed publish.
       - name: Test release selection offline
         shell: pwsh
         run: ./tests/update_versions.ps1
+      - name: Test schedule and recovery offline
+        run: bash tests/plan.sh
       - name: Resolve stable clients and verify existing pins
         if: github.event_name != 'pull_request'
         env:
@@ -51,16 +53,7 @@ jobs:
         run: ./update_versions.ps1
       - name: Select build inputs
         id: plan
-        env:
-          CHECK_ONLY: ${{ github.event.schedule == '17 */6 * * *' }}
-        run: |
-          set -euo pipefail
-          echo "pins=$(jq -c . versions.json)" >> "$GITHUB_OUTPUT"
-          if [[ $CHECK_ONLY == true && -s IMAGES.md ]] && git diff --quiet -- versions.json; then
-            echo 'All three kubectl lines and Rancher are current.' >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'build=true' >> "$GITHUB_OUTPUT"
-          fi
+        run: bash scripts/plan.sh
 
   build:
     name: Build and test Linux/${{ matrix.arch }}
