@@ -34,7 +34,12 @@ function Set-ClientPin {
 }
 
 $request = @{ TimeoutSec = 30; MaximumRetryCount = 3; RetryIntervalSec = 5 }
-$release = Invoke-RestMethod @request -Uri 'https://api.github.com/repos/rancher/cli/releases/latest'
+# Keep the token out of the shared request options used for dl.k8s.io.
+$githubHeaders = @{}
+if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+    $githubHeaders.Authorization = "Bearer $env:GH_TOKEN"
+}
+$release = Invoke-RestMethod @request -Headers $githubHeaders -Uri 'https://api.github.com/repos/rancher/cli/releases/latest'
 if ($release.draft -or $release.prerelease) { throw 'Expected a stable Rancher release' }
 $tag = $release.tag_name
 $assets = @($release.assets | Where-Object name -CEQ "rancher-linux-amd64-$tag.tar.gz")

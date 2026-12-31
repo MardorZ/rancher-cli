@@ -10,7 +10,12 @@ ARG KUBECTL_SHA256=$('b' * 64)
 "@
 
 function Invoke-RestMethod {
-    param($Uri, $TimeoutSec, $MaximumRetryCount, $RetryIntervalSec)
+    param($Uri, $TimeoutSec, $MaximumRetryCount, $RetryIntervalSec, $Headers)
+    if ($Uri -ceq 'https://api.github.com/repos/rancher/cli/releases/latest' -and $case -eq 'authenticated') {
+        if ($Headers.Authorization -cne 'Bearer test-token') { throw 'Missing GitHub authorization' }
+    } elseif ($null -ne $Headers.Authorization) {
+        throw "Unexpected authorization for $Uri"
+    }
     switch ($Uri) {
         'https://api.github.com/repos/rancher/cli/releases/latest' {
             return @{
@@ -30,8 +35,10 @@ function Invoke-RestMethod {
 }
 
 $path = [IO.Path]::GetTempFileName()
+$originalToken = $env:GH_TOKEN
 try {
-    foreach ($case in 'current','rancher','kubectl','both','older','preview','checksum','malformed') {
+    foreach ($case in 'current','authenticated','rancher','kubectl','both','older','preview','checksum','malformed') {
+        $env:GH_TOKEN = if ($case -eq 'authenticated') { 'test-token' } else { $null }
         $rancher = 'v2.9.0'
         $kubectl = 'v1.38.0'
         $rancherHash = 'a' * 64
@@ -68,5 +75,6 @@ try {
         Write-Host "Passed $case"
     }
 } finally {
+    $env:GH_TOKEN = $originalToken
     Remove-Item -LiteralPath $path
 }
