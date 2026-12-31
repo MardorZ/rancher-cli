@@ -65,6 +65,8 @@ jobs:
 
       - name: Check stable releases and validate checksums
         id: releases
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
