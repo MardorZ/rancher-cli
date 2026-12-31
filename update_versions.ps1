@@ -1,57 +1,97 @@
-# Resolve stable Linux/amd64 releases and update the Dockerfile only after
-# both sets of metadata have passed validation.
+# Resolve stable clients for both CPU architectures before changing any pins.
 [CmdletBinding()]
-param([string]$Path = (Join-Path $PSScriptRoot 'Dockerfile'))
+param([string]$Path = (Join-Path $PSScriptRoot 'versions.json'))
 
 $ErrorActionPreference = 'Stop'
-$file = Get-Content -LiteralPath $Path -Raw
+$original = Get-Content -LiteralPath $Path -Raw
+$pins = $original | ConvertFrom-Json
+$architectures = 'amd64', 'arm64'
+$request = @{ TimeoutSec = 30; MaximumRetryCount = 3; RetryIntervalSec = 5 }
 
-function Set-ClientPin {
-    param([string]$Client, [string]$Tag, [string]$Checksum)
-
-    if ($Tag -cnotmatch '^v([0-9]+\.[0-9]+\.[0-9]+)$' -or
-        $Checksum -cnotmatch '^[0-9a-f]{64}$') {
-        throw "Invalid stable release or SHA-256 for $Client"
-    }
-    $version = $Tag.Substring(1)
-    $pattern = "(?m)^ARG ${Client}_VERSION=([0-9]+\.[0-9]+\.[0-9]+)\r?\nARG ${Client}_SHA256=([0-9a-f]{64})(?=\r?$)"
-    $pins = [regex]::Matches($script:file, $pattern)
-    if ($pins.Count -ne 1) { throw "Expected one version and checksum for $Client" }
-    $current = $pins[0].Groups[1].Value
-    Write-Host "$Client pinned $current, upstream $version"
-    if ([version]$version -lt [version]$current) {
-        Write-Warning "Ignoring older release $Tag for $Client"
-        return
-    }
-    if ([version]$version -eq [version]$current) {
-        if ($Checksum -cne $pins[0].Groups[2].Value) {
-            throw "Upstream checksum changed for the pinned $Client $Tag"
+function Assert-Pin {
+    param($Pin)
+    if ($Pin.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Invalid pinned version' }
+    foreach ($arch in $architectures) {
+        if ($Pin.$arch -cnotmatch '^[0-9a-f]{64}\z') {
+            throw "Invalid SHA-256 for $($Pin.version) linux/$arch"
         }
-        return
     }
-    $script:file = $script:file.Replace($pins[0].Value,
-        "ARG ${Client}_VERSION=$version`nARG ${Client}_SHA256=$Checksum")
 }
 
-$request = @{ TimeoutSec = 30; MaximumRetryCount = 3; RetryIntervalSec = 5 }
-# Keep the token out of the shared request options used for dl.k8s.io.
+function Select-Pin {
+    param($Name, $Current, $Candidate)
+    Assert-Pin $Candidate
+    Write-Host "$Name pinned $($Current.version), upstream $($Candidate.version)"
+    if ($null -eq $Current -or [version]$Candidate.version -gt [version]$Current.version) {
+        return $Candidate
+    }
+    if ([version]$Candidate.version -lt [version]$Current.version) {
+        Write-Warning "Ignoring older $Name $($Candidate.version)"
+        return $Current
+    }
+    foreach ($arch in $architectures) {
+        if ($Candidate.$arch -cne $Current.$arch) {
+            throw "Upstream checksum changed for pinned $Name $($Current.version) linux/$arch"
+        }
+    }
+    return $Current
+}
+
+function Get-KubectlVersion {
+    param([string]$Channel)
+    $tag = (Invoke-RestMethod @request -Uri "$base/$Channel.txt").Trim()
+    if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') { throw "Invalid kubectl version for $Channel" }
+    return [version]$tag.Substring(1)
+}
+
+Assert-Pin $pins.rancher
+if ($pins.kubectl.Count -ne 3) { throw 'Expected three kubectl pins' }
+$byMinor = @{}
+foreach ($pin in $pins.kubectl) {
+    Assert-Pin $pin
+    $minor = ([version]$pin.version).ToString(2)
+    if ($byMinor.ContainsKey($minor)) { throw "Duplicate kubectl minor $minor" }
+    $byMinor[$minor] = $pin
+}
+$highest = ($pins.kubectl.version | ForEach-Object { [version]$_ } | Sort-Object -Descending)[0]
+
+# Keep GitHub authorization separate from the options shared with dl.k8s.io.
 $githubHeaders = @{}
 if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
     $githubHeaders.Authorization = "Bearer $env:GH_TOKEN"
 }
 $release = Invoke-RestMethod @request -Headers $githubHeaders -Uri 'https://api.github.com/repos/rancher/cli/releases/latest'
-if ($release.draft -or $release.prerelease) { throw 'Expected a stable Rancher release' }
 $tag = $release.tag_name
-$assets = @($release.assets | Where-Object name -CEQ "rancher-linux-amd64-$tag.tar.gz")
-if ($assets.Count -ne 1 -or $assets[0].digest -cnotmatch '^sha256:([0-9a-f]{64})$') {
-    throw "Missing or invalid Rancher Linux/amd64 asset digest for $tag"
+if ($release.draft -or $release.prerelease -or $tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') {
+    throw 'Expected a stable Rancher release'
 }
-Set-ClientPin RANCHER $tag $Matches[1]
+$rancher = [ordered]@{ version = $tag.Substring(1) }
+foreach ($arch in $architectures) {
+    $assets = @($release.assets | Where-Object name -CEQ "rancher-linux-$arch-$tag.tar.gz")
+    if ($assets.Count -ne 1 -or $assets[0].digest -cnotmatch '^sha256:([0-9a-f]{64})\z') {
+        throw "Missing or invalid Rancher linux/$arch asset digest for $tag"
+    }
+    $rancher[$arch] = $Matches[1]
+}
+$pins.rancher = Select-Pin Rancher $pins.rancher $rancher
 
 $base = 'https://dl.k8s.io/release'
-$stable = (Invoke-RestMethod @request -Uri "$base/stable.txt").Trim()
-if ($stable -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid kubectl stable version' }
-$sha = (Invoke-RestMethod @request -Uri "$base/$stable/bin/linux/amd64/kubectl.sha256").Trim()
-Set-ClientPin KUBECTL $stable $sha
+$stable = Get-KubectlVersion stable
+# A stale CDN response must not shift the entire window backwards.
+$top = if ($stable -gt $highest) { $stable } else { $highest }
+$pins.kubectl = foreach ($offset in 0..2) {
+    $minor = "$($top.Major).$($top.Minor - $offset)"
+    $version = if ($stable.ToString(2) -eq $minor) { $stable } else { Get-KubectlVersion "stable-$minor" }
+    if ($version.ToString(2) -ne $minor) { throw "Unexpected kubectl $version for $minor" }
+    $candidate = [ordered]@{ version = $version.ToString() }
+    foreach ($arch in $architectures) {
+        $url = "$base/v$version/bin/linux/$arch/kubectl.sha256"
+        $candidate[$arch] = (Invoke-RestMethod @request -Uri $url).Trim()
+    }
+    Select-Pin kubectl $byMinor[$minor] $candidate
+}
 
-Set-Content -LiteralPath $Path -Value $file -Encoding utf8NoBOM -NoNewline
+$json = ($pins | ConvertTo-Json -Depth 4).Replace("`r`n", "`n") + "`n"
+if ($json -cne $original) {
+    Set-Content -LiteralPath $Path -Value $json -Encoding utf8NoBOM -NoNewline
+}
