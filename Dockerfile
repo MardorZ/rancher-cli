@@ -22,7 +22,7 @@ RUN set -eu; \
     curl -fsSL --retry 4 --retry-all-errors --connect-timeout 15 --max-time 120 \
         -o rancher.tar.gz "https://github.com/rancher/cli/releases/download/v$version/rancher-linux-$arch-v$version.tar.gz"; \
     echo "$sha  rancher.tar.gz" | sha256sum -c -; \
-    tar -xzf rancher.tar.gz "rancher-v$version/rancher"; \
+    tar -xzf rancher.tar.gz; \
     install -m 0755 "rancher-v$version/rancher" /usr/local/bin/rancher; \
     cd /; \
     rm -rf "$tmp"; \
